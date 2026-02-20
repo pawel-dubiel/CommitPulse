@@ -12,6 +12,8 @@ pub struct CommitInfo {
     pub timestamp: i64,
     pub lines_added: usize,
     pub lines_deleted: usize,
+    pub is_merge: bool,
+    pub merge_msg: Option<String>,
 }
 
 pub fn stream_commits<P: AsRef<Path>>(repo_path: P) -> (mpsc::Receiver<CommitInfo>, thread::JoinHandle<Result<(), String>>) {
@@ -49,6 +51,13 @@ pub fn stream_commits<P: AsRef<Path>>(repo_path: P) -> (mpsc::Receiver<CommitInf
             let lines_added = stats.insertions();
             let lines_deleted = stats.deletions();
 
+            let is_merge = commit.parent_count() > 1;
+            let merge_msg = if is_merge {
+                commit.summary().map(|s| s.to_string())
+            } else {
+                None
+            };
+
             let info = CommitInfo {
                 id: oid.to_string(),
                 author: name,
@@ -56,6 +65,8 @@ pub fn stream_commits<P: AsRef<Path>>(repo_path: P) -> (mpsc::Receiver<CommitInf
                 timestamp: time.seconds(),
                 lines_added,
                 lines_deleted,
+                is_merge,
+                merge_msg,
             };
 
             // Send to UI thread. If it's closed, we can just stop.

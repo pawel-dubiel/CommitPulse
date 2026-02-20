@@ -37,6 +37,7 @@ struct AppState {
     total_deleted: usize,
     authors: HashMap<String, AuthorInfo>,
     recent_commits: Vec<RecentCommit>, // Keeps commits from the last 90 days
+    recent_merges: Vec<CommitInfo>,    // Keeps merges from the last 30 days
     activity_timeline: Vec<u64>, // last 30 frames of total changes
     is_playing: bool,
     is_finished: bool,
@@ -53,6 +54,7 @@ impl AppState {
             total_deleted: 0,
             authors: HashMap::new(),
             recent_commits: Vec::new(),
+            recent_merges: Vec::new(),
             activity_timeline: vec![0; 30],
             is_playing: true,
             is_finished: false,
@@ -95,6 +97,11 @@ impl AppState {
                         lines_deleted: commit.lines_deleted,
                     });
 
+                    // Save merges
+                    if commit.is_merge {
+                        self.recent_merges.push(commit.clone());
+                    }
+
                     let total_changes = (commit.lines_added + commit.lines_deleted) as u64;
                     self.activity_timeline.push(total_changes);
                     if self.activity_timeline.len() > 30 {
@@ -114,6 +121,10 @@ impl AppState {
         // Prune recent commits older than 90 days (90 * 24 * 60 * 60 = 7,776,000 seconds)
         let ninety_days_ago = self.current_timestamp - 7_776_000;
         self.recent_commits.retain(|c| c.timestamp >= ninety_days_ago);
+
+        // Prune recent merges older than 30 days (30 * 24 * 60 * 60 = 2,592,000 seconds)
+        let thirty_days_ago = self.current_timestamp - 2_592_000;
+        self.recent_merges.retain(|m| m.timestamp >= thirty_days_ago);
     }
 }
 
@@ -169,7 +180,7 @@ fn run_app<B: Backend>(
 
             let bottom_chunks = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
+                .constraints([Constraint::Ratio(1, 3), Constraint::Ratio(1, 3), Constraint::Ratio(1, 3)].as_ref())
                 .split(chunks[2]);
 
             // 1. Header & Stats
@@ -271,6 +282,28 @@ fn run_app<B: Backend>(
                 .block(Block::default().borders(Borders::ALL).title(" Fastest Growing Authors (Last 90 Days) "))
                 .style(Style::default().fg(Color::White));
             f.render_widget(growing_authors_widget, bottom_chunks[1]);
+
+            // 5. Recent Merges List (Recent 30 Days)
+            // Sort recent merges descending by time
+            let mut merges_vec = app.recent_merges.clone();
+            merges_vec.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+            let merges_list: Vec<ListItem> = merges_vec
+                .into_iter()
+                .take(15) // Top 15 max
+                .map(|m| {
+                    let summary = m.merge_msg.unwrap_or_else(|| "Unknown Merge".to_string());
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("{:<30}", summary), Style::default().fg(Color::Magenta)),
+                        Span::raw(format!(" (by {})", m.author)),
+                    ]))
+                })
+                .collect();
+
+            let merges_widget = List::new(merges_list)
+                .block(Block::default().borders(Borders::ALL).title(" Recent Merges (Last 30 Days) "))
+                .style(Style::default().fg(Color::White));
+            f.render_widget(merges_widget, bottom_chunks[2]);
         })?;
 
         let timeout = tick_rate
