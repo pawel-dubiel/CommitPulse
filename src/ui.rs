@@ -23,15 +23,25 @@ struct AuthorInfo {
     lines_deleted: usize,
 }
 
+#[derive(Clone)]
+struct RecentCommit {
+    author: String,
+    timestamp: i64,
+    lines_added: usize,
+    lines_deleted: usize,
+}
+
 struct AppState {
     commits_processed: usize,
     total_added: usize,
     total_deleted: usize,
     authors: HashMap<String, AuthorInfo>,
+    recent_commits: Vec<RecentCommit>, // Keeps commits from the last 90 days
     activity_timeline: Vec<u64>, // last 30 frames of total changes
     is_playing: bool,
     is_finished: bool,
     current_date: String,
+    current_timestamp: i64,
     rx: mpsc::Receiver<CommitInfo>,
 }
 
@@ -42,10 +52,12 @@ impl AppState {
             total_added: 0,
             total_deleted: 0,
             authors: HashMap::new(),
+            recent_commits: Vec::new(),
             activity_timeline: vec![0; 30],
             is_playing: true,
             is_finished: false,
             current_date: String::from("Starting..."),
+            current_timestamp: 0,
             rx,
         }
     }
@@ -64,6 +76,7 @@ impl AppState {
                     self.total_added += commit.lines_added;
                     self.total_deleted += commit.lines_deleted;
                     self.current_date = commit.datetime.format("%Y-%m-%d %H:%M:%S").to_string();
+                    self.current_timestamp = commit.timestamp;
                     
                     let author_info = self.authors.entry(commit.author.clone()).or_insert(AuthorInfo {
                         commits: 0,
@@ -73,6 +86,14 @@ impl AppState {
                     author_info.commits += 1;
                     author_info.lines_added += commit.lines_added;
                     author_info.lines_deleted += commit.lines_deleted;
+
+                    // Save to recent sliding window
+                    self.recent_commits.push(RecentCommit {
+                        author: commit.author.clone(),
+                        timestamp: commit.timestamp,
+                        lines_added: commit.lines_added,
+                        lines_deleted: commit.lines_deleted,
+                    });
 
                     let total_changes = (commit.lines_added + commit.lines_deleted) as u64;
                     self.activity_timeline.push(total_changes);
@@ -89,6 +110,10 @@ impl AppState {
                 }
             }
         }
+
+        // Prune recent commits older than 90 days (90 * 24 * 60 * 60 = 7,776,000 seconds)
+        let ninety_days_ago = self.current_timestamp - 7_776_000;
+        self.recent_commits.retain(|c| c.timestamp >= ninety_days_ago);
     }
 }
 
@@ -135,12 +160,17 @@ fn run_app<B: Backend>(
                 .constraints(
                     [
                         Constraint::Length(5),      // Header / Stats
-                        Constraint::Percentage(50), // Activity Chart
-                        Constraint::Percentage(50), // Authors List
+                        Constraint::Percentage(40), // Activity Chart
+                        Constraint::Percentage(60), // Authors Split Lists
                     ]
                     .as_ref(),
                 )
                 .split(f.area());
+
+            let bottom_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
+                .split(chunks[2]);
 
             // 1. Header & Stats
             let status_text = if app.is_finished {
@@ -206,9 +236,41 @@ fn run_app<B: Backend>(
                 .collect();
 
             let authors_widget = List::new(authors_list)
-                .block(Block::default().borders(Borders::ALL).title(" Top Authors (Live Streaming) "))
+                .block(Block::default().borders(Borders::ALL).title(" Top Authors (All-Time) "))
                 .style(Style::default().fg(Color::White));
-            f.render_widget(authors_widget, chunks[2]);
+            f.render_widget(authors_widget, bottom_chunks[0]);
+
+            // 4. Fastest Growing Authors List (Recent 3 Months)
+            let mut recent_authors: HashMap<String, AuthorInfo> = HashMap::new();
+            for commit in &app.recent_commits {
+                let author_info = recent_authors.entry(commit.author.clone()).or_insert(AuthorInfo {
+                    commits: 0,
+                    lines_added: 0,
+                    lines_deleted: 0,
+                });
+                author_info.commits += 1;
+                author_info.lines_added += commit.lines_added;
+                author_info.lines_deleted += commit.lines_deleted;
+            }
+
+            let mut growing_authors_vec: Vec<(&String, &AuthorInfo)> = recent_authors.iter().collect();
+            growing_authors_vec.sort_by(|a, b| b.1.commits.cmp(&a.1.commits)); // Sort by recent commits
+
+            let growing_authors_list: Vec<ListItem> = growing_authors_vec
+                .into_iter()
+                .take(15)
+                .map(|(name, info)| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("{:<20}", name), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::raw(format!(" {} commits (Recent)", info.commits)),
+                    ]))
+                })
+                .collect();
+
+            let growing_authors_widget = List::new(growing_authors_list)
+                .block(Block::default().borders(Borders::ALL).title(" Fastest Growing Authors (Last 90 Days) "))
+                .style(Style::default().fg(Color::White));
+            f.render_widget(growing_authors_widget, bottom_chunks[1]);
         })?;
 
         let timeout = tick_rate
