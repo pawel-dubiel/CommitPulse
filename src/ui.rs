@@ -11,12 +11,13 @@ use ratatui::{
     widgets::{BarChart, Block, Borders, List, ListItem, Paragraph},
     Terminal,
 };
-use std::{error::Error, io, collections::HashMap};
+use std::{error::Error, io, collections::{HashMap, VecDeque}};
 use std::time::Duration;
 use std::sync::mpsc;
 
 use crate::engine::CommitInfo;
 
+#[derive(Clone)]
 struct AuthorInfo {
     commits: usize,
     lines_added: usize,
@@ -36,8 +37,11 @@ struct AppState {
     total_added: usize,
     total_deleted: usize,
     authors: HashMap<String, AuthorInfo>,
-    recent_commits: Vec<RecentCommit>, // Keeps commits from the last 90 days
-    recent_merges: Vec<CommitInfo>,    // Keeps merges from the last 30 days
+    top_authors: Vec<(String, AuthorInfo)>,
+    recent_commits: VecDeque<RecentCommit>, // Keeps commits from the last 90 days
+    recent_authors: HashMap<String, AuthorInfo>,
+    top_recent_authors: Vec<(String, AuthorInfo)>,
+    recent_merges: VecDeque<CommitInfo>,    // Keeps merges from the last 30 days
     activity_timeline: Vec<u64>, // last 30 frames of total changes
     is_playing: bool,
     is_finished: bool,
@@ -53,8 +57,11 @@ impl AppState {
             total_added: 0,
             total_deleted: 0,
             authors: HashMap::new(),
-            recent_commits: Vec::new(),
-            recent_merges: Vec::new(),
+            top_authors: Vec::new(),
+            recent_commits: VecDeque::new(),
+            recent_authors: HashMap::new(),
+            top_recent_authors: Vec::new(),
+            recent_merges: VecDeque::new(),
             activity_timeline: vec![0; 30],
             is_playing: true,
             is_finished: false,
@@ -69,11 +76,13 @@ impl AppState {
             return;
         }
 
+        let mut changed_authors = false;
+
         // Try reading until the queue is empty or channel disconnected
-        // We read a batch to keep the UI smooth if parsing is faster
-        for _ in 0..10 {
+        for _ in 0..50 {
             match self.rx.try_recv() {
                 Ok(commit) => {
+                    changed_authors = true;
                     self.commits_processed += 1;
                     self.total_added += commit.lines_added;
                     self.total_deleted += commit.lines_deleted;
@@ -90,16 +99,25 @@ impl AppState {
                     author_info.lines_deleted += commit.lines_deleted;
 
                     // Save to recent sliding window
-                    self.recent_commits.push(RecentCommit {
+                    self.recent_commits.push_back(RecentCommit {
                         author: commit.author.clone(),
                         timestamp: commit.timestamp,
                         lines_added: commit.lines_added,
                         lines_deleted: commit.lines_deleted,
                     });
 
+                    let r_author_info = self.recent_authors.entry(commit.author.clone()).or_insert(AuthorInfo {
+                        commits: 0,
+                        lines_added: 0,
+                        lines_deleted: 0,
+                    });
+                    r_author_info.commits += 1;
+                    r_author_info.lines_added += commit.lines_added;
+                    r_author_info.lines_deleted += commit.lines_deleted;
+
                     // Save merges
                     if commit.is_merge {
-                        self.recent_merges.push(commit.clone());
+                        self.recent_merges.push_back(commit.clone());
                     }
 
                     let total_changes = (commit.lines_added + commit.lines_deleted) as u64;
@@ -109,23 +127,61 @@ impl AppState {
                     }
                 },
                 Err(mpsc::TryRecvError::Empty) => {
-                    break; // No more commits ready right now
+                    break;
                 },
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.is_finished = true; // Background thread finished
+                    self.is_finished = true;
                     break;
                 }
             }
         }
 
-        // Prune recent commits older than 90 days (90 * 24 * 60 * 60 = 7,776,000 seconds)
+        // Prune recent commits older than 90 days
         let ninety_days_ago = self.current_timestamp - 7_776_000;
-        self.recent_commits.retain(|c| c.timestamp >= ninety_days_ago);
+        while let Some(c) = self.recent_commits.front() {
+            if c.timestamp < ninety_days_ago {
+                if let Some(info) = self.recent_authors.get_mut(&c.author) {
+                    info.commits = info.commits.saturating_sub(1);
+                    info.lines_added = info.lines_added.saturating_sub(c.lines_added);
+                    info.lines_deleted = info.lines_deleted.saturating_sub(c.lines_deleted);
+                }
+                self.recent_commits.pop_front();
+                changed_authors = true;
+            } else {
+                break;
+            }
+        }
+        self.recent_authors.retain(|_, info| info.commits > 0);
 
-        // Prune recent merges older than 30 days (30 * 24 * 60 * 60 = 2,592,000 seconds)
+        // Prune recent merges older than 30 days
         let thirty_days_ago = self.current_timestamp - 2_592_000;
-        self.recent_merges.retain(|m| m.timestamp >= thirty_days_ago);
+        while let Some(m) = self.recent_merges.front() {
+            if m.timestamp < thirty_days_ago {
+                self.recent_merges.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if changed_authors {
+            self.top_authors = get_top_20(&self.authors);
+            self.top_recent_authors = get_top_20(&self.recent_authors);
+        }
     }
+}
+
+fn get_top_20(authors: &HashMap<String, AuthorInfo>) -> Vec<(String, AuthorInfo)> {
+    let mut top: Vec<(&String, &AuthorInfo)> = Vec::with_capacity(21);
+    for (name, info) in authors {
+        let pos = top.partition_point(|&(_n, i)| i.commits > info.commits);
+        if pos < 20 {
+            top.insert(pos, (name, info));
+            if top.len() > 20 {
+                top.pop();
+            }
+        }
+    }
+    top.into_iter().map(|(n, i)| (n.clone(), i.clone())).collect()
 }
 
 fn format_number(n: usize) -> String {
@@ -238,12 +294,8 @@ fn run_app<B: Backend>(
             f.render_widget(barchart, chunks[1]);
 
             // 3. Authors List (Racing style)
-            let mut authors_vec: Vec<(&String, &AuthorInfo)> = app.authors.iter().collect();
-            authors_vec.sort_by(|a, b| b.1.commits.cmp(&a.1.commits)); // Sort descending by commit count
-
-            let authors_list: Vec<ListItem> = authors_vec
-                .into_iter()
-                .take(20) // Top 20 max
+            let authors_list: Vec<ListItem> = app.top_authors
+                .iter()
                 .map(|(name, info)| {
                     let avg_add = if info.commits > 0 { info.lines_added / info.commits } else { 0 };
                     let avg_del = if info.commits > 0 { info.lines_deleted / info.commits } else { 0 };
@@ -262,24 +314,8 @@ fn run_app<B: Backend>(
             f.render_widget(authors_widget, bottom_chunks[0]);
 
             // 4. Fastest Growing Authors List (Recent 3 Months)
-            let mut recent_authors: HashMap<String, AuthorInfo> = HashMap::new();
-            for commit in &app.recent_commits {
-                let author_info = recent_authors.entry(commit.author.clone()).or_insert(AuthorInfo {
-                    commits: 0,
-                    lines_added: 0,
-                    lines_deleted: 0,
-                });
-                author_info.commits += 1;
-                author_info.lines_added += commit.lines_added;
-                author_info.lines_deleted += commit.lines_deleted;
-            }
-
-            let mut growing_authors_vec: Vec<(&String, &AuthorInfo)> = recent_authors.iter().collect();
-            growing_authors_vec.sort_by(|a, b| b.1.commits.cmp(&a.1.commits)); // Sort by recent commits
-
-            let growing_authors_list: Vec<ListItem> = growing_authors_vec
-                .into_iter()
-                .take(20)
+            let growing_authors_list: Vec<ListItem> = app.top_recent_authors
+                .iter()
                 .map(|(name, info)| {
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{:<20}", name), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
@@ -294,15 +330,13 @@ fn run_app<B: Backend>(
             f.render_widget(growing_authors_widget, bottom_chunks[1]);
 
             // 5. Recent Merges List (Recent 30 Days)
-            // Sort recent merges descending by time
-            let mut merges_vec = app.recent_merges.clone();
-            merges_vec.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-
-            let merges_list: Vec<ListItem> = merges_vec
-                .into_iter()
+            // recent_merges is a VecDeque ordered oldest to newest, so we iterate in reverse
+            let merges_list: Vec<ListItem> = app.recent_merges
+                .iter()
+                .rev()
                 .take(20) // Top 20 max
                 .map(|m| {
-                    let summary = m.merge_msg.unwrap_or_else(|| "Unknown Merge".to_string());
+                    let summary = m.merge_msg.clone().unwrap_or_else(|| "Unknown Merge".to_string());
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{:<30}", summary), Style::default().fg(Color::Magenta)),
                         Span::raw(format!(" (by {})", m.author)),
