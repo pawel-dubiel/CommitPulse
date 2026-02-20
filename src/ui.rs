@@ -17,11 +17,17 @@ use std::sync::mpsc;
 
 use crate::engine::CommitInfo;
 
+struct AuthorInfo {
+    commits: usize,
+    lines_added: usize,
+    lines_deleted: usize,
+}
+
 struct AppState {
     commits_processed: usize,
     total_added: usize,
     total_deleted: usize,
-    authors: HashMap<String, usize>,
+    authors: HashMap<String, AuthorInfo>,
     activity_timeline: Vec<u64>, // last 30 frames of total changes
     is_playing: bool,
     is_finished: bool,
@@ -59,7 +65,14 @@ impl AppState {
                     self.total_deleted += commit.lines_deleted;
                     self.current_date = commit.datetime.format("%Y-%m-%d %H:%M:%S").to_string();
                     
-                    *self.authors.entry(commit.author.clone()).or_insert(0) += 1;
+                    let author_info = self.authors.entry(commit.author.clone()).or_insert(AuthorInfo {
+                        commits: 0,
+                        lines_added: 0,
+                        lines_deleted: 0,
+                    });
+                    author_info.commits += 1;
+                    author_info.lines_added += commit.lines_added;
+                    author_info.lines_deleted += commit.lines_deleted;
 
                     let total_changes = (commit.lines_added + commit.lines_deleted) as u64;
                     self.activity_timeline.push(total_changes);
@@ -138,13 +151,18 @@ fn run_app<B: Backend>(
                 " [PAUSED]"
             };
 
+            let avg_added = if app.commits_processed > 0 { app.total_added / app.commits_processed } else { 0 };
+            let avg_deleted = if app.commits_processed > 0 { app.total_deleted / app.commits_processed } else { 0 };
+
             let header_text = format!(
-                " Time: {} {} | Commits Processed: {} \n Lines Added: {} | Lines Deleted: {}\n Controls: [Space] Play/Pause | [q] Quit",
+                " Time: {} {} | Commits Processed: {} \n Lines Added: {} (Avg: {}/commit) | Lines Deleted: {} (Avg: {}/commit)\n Controls: [Space] Play/Pause | [q] Quit",
                 app.current_date,
                 status_text,
                 app.commits_processed,
                 app.total_added,
-                app.total_deleted
+                avg_added,
+                app.total_deleted,
+                avg_deleted
             );
 
             let header = Paragraph::new(header_text)
@@ -169,16 +187,20 @@ fn run_app<B: Backend>(
             f.render_widget(barchart, chunks[1]);
 
             // 3. Authors List (Racing style)
-            let mut authors_vec: Vec<(&String, &usize)> = app.authors.iter().collect();
-            authors_vec.sort_by(|a, b| b.1.cmp(a.1)); // Sort descending by commit count
+            let mut authors_vec: Vec<(&String, &AuthorInfo)> = app.authors.iter().collect();
+            authors_vec.sort_by(|a, b| b.1.commits.cmp(&a.1.commits)); // Sort descending by commit count
 
             let authors_list: Vec<ListItem> = authors_vec
                 .into_iter()
                 .take(15) // Top 15 max
-                .map(|(name, commits)| {
+                .map(|(name, info)| {
+                    let avg_add = if info.commits > 0 { info.lines_added / info.commits } else { 0 };
+                    let avg_del = if info.commits > 0 { info.lines_deleted / info.commits } else { 0 };
+                    
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{:<20}", name), Style::default().fg(Color::Green)),
-                        Span::raw(format!(" {} commits", commits)),
+                        Span::raw(format!(" {} commits ", info.commits)),
+                        Span::styled(format!("(+{} / -{} avg/commit)", avg_add, avg_del), Style::default().fg(Color::DarkGray)),
                     ]))
                 })
                 .collect();
