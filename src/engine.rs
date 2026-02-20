@@ -12,6 +12,8 @@ pub struct CommitInfo {
     pub timestamp: i64,
     pub lines_added: usize,
     pub lines_deleted: usize,
+    pub net_lines: i64,
+    pub files_changed: std::collections::HashMap<String, (usize, usize)>, // (added, deleted)
     pub is_merge: bool,
     pub merge_msg: Option<String>,
 }
@@ -48,8 +50,39 @@ pub fn stream_commits<P: AsRef<Path>>(repo_path: P) -> (mpsc::Receiver<CommitInf
 
             let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None).map_err(|e| e.to_string())?;
             let stats = diff.stats().map_err(|e| e.to_string())?;
-            let lines_added = stats.insertions();
-            let lines_deleted = stats.deletions();
+            let mut lines_added = stats.insertions();
+            let mut lines_deleted = stats.deletions();
+            
+            // Re-calculate the actual sum, the C-binding can sometimes report maxed stats
+            lines_added = 0;
+            lines_deleted = 0;
+
+            let mut files_changed: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+
+            // To map file lines we need to run `find_similar` or simply iterate over deltas
+            let mut diff_options = git2::DiffOptions::new();
+            let mut detailed_diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut diff_options)).map_err(|e| e.to_string())?;
+
+            detailed_diff.print(git2::DiffFormat::Patch, |delta, _hunk, line| {
+                if let Some(path) = delta.new_file().path() {
+                    let path_str = path.to_string_lossy().to_string();
+                    let entry = files_changed.entry(path_str).or_insert((0, 0));
+                    match line.origin() {
+                        '+' => {
+                            entry.0 += 1;
+                            lines_added += 1;
+                        }
+                        '-' => {
+                            entry.1 += 1;
+                            lines_deleted += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            }).map_err(|e| e.to_string())?;
+
+            let net_lines = (lines_added as i64) - (lines_deleted as i64);
 
             let is_merge = commit.parent_count() > 1;
             let merge_msg = if is_merge {
@@ -65,6 +98,8 @@ pub fn stream_commits<P: AsRef<Path>>(repo_path: P) -> (mpsc::Receiver<CommitInf
                 timestamp: time.seconds(),
                 lines_added,
                 lines_deleted,
+                net_lines,
+                files_changed,
                 is_merge,
                 merge_msg,
             };

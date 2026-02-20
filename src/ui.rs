@@ -17,6 +17,24 @@ use std::sync::mpsc;
 
 use crate::engine::CommitInfo;
 
+#[derive(Clone, PartialEq)]
+enum ViewState {
+    Authors,
+    Files,
+    Commits,
+}
+
+#[derive(Clone)]
+struct FileStat {
+    changes: usize, // insertions + deletions
+}
+
+#[derive(Clone)]
+struct LangStat {
+    lines_added: usize,
+    lines_deleted: usize,
+}
+
 #[derive(Clone)]
 struct AuthorInfo {
     commits: usize,
@@ -47,6 +65,13 @@ struct AppState {
     is_finished: bool,
     current_date: String,
     current_timestamp: i64,
+    current_view: ViewState,
+    files: HashMap<String, FileStat>,
+    top_files: Vec<(String, FileStat)>,
+    languages: HashMap<String, LangStat>,
+    top_languages: Vec<(String, LangStat)>,
+    largest_commits: Vec<CommitInfo>,
+    net_lines: i64,
     rx: mpsc::Receiver<CommitInfo>,
 }
 
@@ -67,6 +92,13 @@ impl AppState {
             is_finished: false,
             current_date: String::from("Starting..."),
             current_timestamp: 0,
+            current_view: ViewState::Authors,
+            files: HashMap::new(),
+            top_files: Vec::new(),
+            languages: HashMap::new(),
+            top_languages: Vec::new(),
+            largest_commits: Vec::new(),
+            net_lines: 0,
             rx,
         }
     }
@@ -86,8 +118,35 @@ impl AppState {
                     self.commits_processed += 1;
                     self.total_added += commit.lines_added;
                     self.total_deleted += commit.lines_deleted;
+                    self.net_lines = self.net_lines + commit.net_lines;
                     self.current_date = commit.datetime.format("%Y-%m-%d %H:%M:%S").to_string();
                     self.current_timestamp = commit.timestamp;
+
+                    // Track Largest Commits
+                    let total_commit_changes = commit.lines_added + commit.lines_deleted;
+                    let pos = self.largest_commits.partition_point(|c| (c.lines_added + c.lines_deleted) > total_commit_changes);
+                    if pos < 20 {
+                        self.largest_commits.insert(pos, commit.clone());
+                        if self.largest_commits.len() > 20 {
+                            self.largest_commits.pop();
+                        }
+                    }
+
+                    // Track Files and Languages
+                    for (file_path, (add, del)) in &commit.files_changed {
+                        let f_stat = self.files.entry(file_path.clone()).or_insert(FileStat { changes: 0 });
+                        f_stat.changes += add + del;
+
+                        let ext = std::path::Path::new(file_path)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+
+                        let l_stat = self.languages.entry(ext).or_insert(LangStat { lines_added: 0, lines_deleted: 0 });
+                        l_stat.lines_added += add;
+                        l_stat.lines_deleted += del;
+                    }
                     
                     let author_info = self.authors.entry(commit.author.clone()).or_insert(AuthorInfo {
                         commits: 0,
@@ -166,6 +225,28 @@ impl AppState {
         if changed_authors {
             self.top_authors = get_top_20(&self.authors);
             self.top_recent_authors = get_top_20(&self.recent_authors);
+            
+            // Re-sort Files
+            let mut top_f: Vec<(&String, &FileStat)> = Vec::with_capacity(21);
+            for (path, stat) in &self.files {
+                let pos = top_f.partition_point(|&(_p, s)| s.changes > stat.changes);
+                if pos < 20 {
+                    top_f.insert(pos, (path, stat));
+                    if top_f.len() > 20 { top_f.pop(); }
+                }
+            }
+            self.top_files = top_f.into_iter().map(|(p, s)| (p.clone(), s.clone())).collect();
+
+            // Re-sort Languages
+            let mut top_l: Vec<(&String, &LangStat)> = Vec::with_capacity(21);
+            for (ext, stat) in &self.languages {
+                let pos = top_l.partition_point(|&(_e, s)| (s.lines_added + s.lines_deleted) > (stat.lines_added + stat.lines_deleted));
+                if pos < 20 {
+                    top_l.insert(pos, (ext, stat));
+                    if top_l.len() > 20 { top_l.pop(); }
+                }
+            }
+            self.top_languages = top_l.into_iter().map(|(e, s)| (e.clone(), s.clone())).collect();
         }
     }
 }
@@ -262,10 +343,12 @@ fn run_app<B: Backend>(
             let avg_deleted = if app.commits_processed > 0 { app.total_deleted / app.commits_processed } else { 0 };
 
             let header_text = format!(
-                " Time: {} {} | Commits Processed: {} \n Lines Added: {} (Avg: {}/commit) | Lines Deleted: {} (Avg: {}/commit)\n Controls: [Space] Play/Pause | [q] Quit",
+                " Time: {} {} | Commits: {} | Net Size: {} lines ({})\n Lines Added: {} (Avg: {}/c) | Lines Deleted: {} (Avg: {}/c)\n Views: [1] Authors [2] Files [3] Commits | Controls: [Space] Play/Pause | [q] Quit",
                 app.current_date,
                 status_text,
                 format_number(app.commits_processed),
+                format_number(app.net_lines.abs() as usize),
+                if app.net_lines >= 0 { "+" } else { "-" },
                 format_number(app.total_added),
                 format_number(avg_added),
                 format_number(app.total_deleted),
@@ -293,61 +376,125 @@ fn run_app<B: Backend>(
                 .value_style(Style::default().bg(Color::Cyan).fg(Color::Black));
             f.render_widget(barchart, chunks[1]);
 
-            // 3. Authors List (Racing style)
-            let authors_list: Vec<ListItem> = app.top_authors
-                .iter()
-                .map(|(name, info)| {
-                    let avg_add = if info.commits > 0 { info.lines_added / info.commits } else { 0 };
-                    let avg_del = if info.commits > 0 { info.lines_deleted / info.commits } else { 0 };
-                    
-                    ListItem::new(Line::from(vec![
-                        Span::styled(format!("{:<20}", name), Style::default().fg(Color::Green)),
-                        Span::raw(format!(" {} commits ", format_number(info.commits))),
-                        Span::styled(format!("(+{} / -{} avg/commit)", format_number(avg_add), format_number(avg_del)), Style::default().fg(Color::DarkGray)),
-                    ]))
-                })
-                .collect();
+            // Render View State Container
+            if app.current_view == ViewState::Authors {
+                // 3. Authors List (Racing style)
+                let authors_list: Vec<ListItem> = app.top_authors
+                    .iter()
+                    .map(|(name, info)| {
+                        let avg_add = if info.commits > 0 { info.lines_added / info.commits } else { 0 };
+                        let avg_del = if info.commits > 0 { info.lines_deleted / info.commits } else { 0 };
+                        
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{:<20}", name), Style::default().fg(Color::Green)),
+                            Span::raw(format!(" {} commits ", format_number(info.commits))),
+                            Span::styled(format!("(+{} / -{} avg/commit)", format_number(avg_add), format_number(avg_del)), Style::default().fg(Color::DarkGray)),
+                        ]))
+                    })
+                    .collect();
 
-            let authors_widget = List::new(authors_list)
-                .block(Block::default().borders(Borders::ALL).title(" Top Authors (All-Time) "))
-                .style(Style::default().fg(Color::White));
-            f.render_widget(authors_widget, bottom_chunks[0]);
+                let authors_widget = List::new(authors_list)
+                    .block(Block::default().borders(Borders::ALL).title(" Top Authors (All-Time) "))
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(authors_widget, bottom_chunks[0]);
 
-            // 4. Fastest Growing Authors List (Recent 3 Months)
-            let growing_authors_list: Vec<ListItem> = app.top_recent_authors
-                .iter()
-                .map(|(name, info)| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(format!("{:<20}", name), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::raw(format!(" {} commits (Recent)", format_number(info.commits))),
-                    ]))
-                })
-                .collect();
+                // 4. Fastest Growing Authors List (Recent 3 Months)
+                let growing_authors_list: Vec<ListItem> = app.top_recent_authors
+                    .iter()
+                    .map(|(name, info)| {
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{:<20}", name), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                            Span::raw(format!(" {} commits (Recent)", format_number(info.commits))),
+                        ]))
+                    })
+                    .collect();
 
-            let growing_authors_widget = List::new(growing_authors_list)
-                .block(Block::default().borders(Borders::ALL).title(" Fastest Growing Authors (Last 90 Days) "))
-                .style(Style::default().fg(Color::White));
-            f.render_widget(growing_authors_widget, bottom_chunks[1]);
+                let growing_authors_widget = List::new(growing_authors_list)
+                    .block(Block::default().borders(Borders::ALL).title(" Fastest Growing Authors (Last 90 Days) "))
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(growing_authors_widget, bottom_chunks[1]);
 
-            // 5. Recent Merges List (Recent 30 Days)
-            // recent_merges is a VecDeque ordered oldest to newest, so we iterate in reverse
-            let merges_list: Vec<ListItem> = app.recent_merges
-                .iter()
-                .rev()
-                .take(20) // Top 20 max
-                .map(|m| {
-                    let summary = m.merge_msg.clone().unwrap_or_else(|| "Unknown Merge".to_string());
-                    ListItem::new(Line::from(vec![
-                        Span::styled(format!("{:<30}", summary), Style::default().fg(Color::Magenta)),
-                        Span::raw(format!(" (by {})", m.author)),
-                    ]))
-                })
-                .collect();
+                // 5. Recent Merges List (Recent 30 Days)
+                // recent_merges is a VecDeque ordered oldest to newest, so we iterate in reverse
+                let merges_list: Vec<ListItem> = app.recent_merges
+                    .iter()
+                    .rev()
+                    .take(20) // Top 20 max
+                    .map(|m| {
+                        let summary = m.merge_msg.clone().unwrap_or_else(|| "Unknown Merge".to_string());
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{:<30}", summary), Style::default().fg(Color::Magenta)),
+                            Span::raw(format!(" (by {})", m.author)),
+                        ]))
+                    })
+                    .collect();
 
-            let merges_widget = List::new(merges_list)
-                .block(Block::default().borders(Borders::ALL).title(" Recent Merges (Last 30 Days) "))
-                .style(Style::default().fg(Color::White));
-            f.render_widget(merges_widget, bottom_chunks[2]);
+                let merges_widget = List::new(merges_list)
+                    .block(Block::default().borders(Borders::ALL).title(" Recent Merges (Last 30 Days) "))
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(merges_widget, bottom_chunks[2]);
+            } else if app.current_view == ViewState::Files {
+                let file_chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
+                    .split(chunks[2]);
+
+                let files_list: Vec<ListItem> = app.top_files
+                    .iter()
+                    .map(|(path, stat)| {
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{:<40}", path), Style::default().fg(Color::Yellow)),
+                            Span::raw(format!(" {} line changes", format_number(stat.changes))),
+                        ]))
+                    })
+                    .collect();
+
+                let files_widget = List::new(files_list)
+                    .block(Block::default().borders(Borders::ALL).title(" Most Churned Files (Hotspots) "))
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(files_widget, file_chunks[0]);
+
+                let lang_list: Vec<ListItem> = app.top_languages
+                    .iter()
+                    .map(|(ext, stat)| {
+                        let net = (stat.lines_added as i64) - (stat.lines_deleted as i64);
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{:<15}", ext), Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                            Span::styled(format!("Net: {}{}", if net >= 0 { "+" } else { "-" }, format_number(net.abs() as usize)), Style::default().fg(if net >= 0 { Color::Green } else { Color::Red })),
+                            Span::raw(format!(" (+{} / -{})", format_number(stat.lines_added), format_number(stat.lines_deleted))),
+                        ]))
+                    })
+                    .collect();
+
+                let lang_widget = List::new(lang_list)
+                    .block(Block::default().borders(Borders::ALL).title(" Languages Breakdown (Extensions) "))
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(lang_widget, file_chunks[1]);
+
+            } else if app.current_view == ViewState::Commits {
+                let commit_chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(100)].as_ref())
+                    .split(chunks[2]);
+
+                let commits_list: Vec<ListItem> = app.largest_commits
+                    .iter()
+                    .map(|c| {
+                        let total = c.lines_added + c.lines_deleted;
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{:<15}", format_number(total)), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                            Span::raw(format!(" (+{} / -{}) ", format_number(c.lines_added), format_number(c.lines_deleted))),
+                            Span::styled(format!(" by {:<15} ", c.author), Style::default().fg(Color::Cyan)),
+                            Span::raw(format!(" [{}]", c.datetime.format("%Y-%m-%d"))),
+                        ]))
+                    })
+                    .collect();
+
+                let commits_widget = List::new(commits_list)
+                    .block(Block::default().borders(Borders::ALL).title(" Wall of Fame (Largest Commits Ever) "))
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(commits_widget, commit_chunks[0]);
+            }
         })?;
 
         let timeout = tick_rate
@@ -359,6 +506,9 @@ fn run_app<B: Backend>(
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char(' ') => app.is_playing = !app.is_playing, // Play/Pause
+                    KeyCode::Char('1') => app.current_view = ViewState::Authors,
+                    KeyCode::Char('2') => app.current_view = ViewState::Files,
+                    KeyCode::Char('3') => app.current_view = ViewState::Commits,
                     _ => {}
                 }
             }
