@@ -128,6 +128,16 @@ impl AppState {
     }
 }
 
+fn format_number(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 pub fn run_tui(rx: mpsc::Receiver<CommitInfo>) -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -199,11 +209,11 @@ fn run_app<B: Backend>(
                 " Time: {} {} | Commits Processed: {} \n Lines Added: {} (Avg: {}/commit) | Lines Deleted: {} (Avg: {}/commit)\n Controls: [Space] Play/Pause | [q] Quit",
                 app.current_date,
                 status_text,
-                app.commits_processed,
-                app.total_added,
-                avg_added,
-                app.total_deleted,
-                avg_deleted
+                format_number(app.commits_processed),
+                format_number(app.total_added),
+                format_number(avg_added),
+                format_number(app.total_deleted),
+                format_number(avg_deleted)
             );
 
             let header = Paragraph::new(header_text)
@@ -240,8 +250,8 @@ fn run_app<B: Backend>(
                     
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{:<20}", name), Style::default().fg(Color::Green)),
-                        Span::raw(format!(" {} commits ", info.commits)),
-                        Span::styled(format!("(+{} / -{} avg/commit)", avg_add, avg_del), Style::default().fg(Color::DarkGray)),
+                        Span::raw(format!(" {} commits ", format_number(info.commits))),
+                        Span::styled(format!("(+{} / -{} avg/commit)", format_number(avg_add), format_number(avg_del)), Style::default().fg(Color::DarkGray)),
                     ]))
                 })
                 .collect();
@@ -273,7 +283,7 @@ fn run_app<B: Backend>(
                 .map(|(name, info)| {
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{:<20}", name), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::raw(format!(" {} commits (Recent)", info.commits)),
+                        Span::raw(format!(" {} commits (Recent)", format_number(info.commits))),
                     ]))
                 })
                 .collect();
