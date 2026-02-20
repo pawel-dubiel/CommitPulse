@@ -1,36 +1,34 @@
-# Git Analyzer 3
+# Git Analyzer
 
-A blazingly fast, multi-view Terminal User Interface (TUI) for analyzing and animating Git repository history. Built entirely in Rust.
+A Terminal User Interface (TUI) tool written in Rust for analyzing and visualizing Git repository histories.
 
 ## Features
 
-- **Blazing Fast Parsing**: Uses `git2` Rust bindings and isolated background threads to parse massive repositories (like the Linux kernel) seamlessly without blocking the UI.
-- **Animated Playback**: Watch as your codebase grows over time with animated commits and running visual averages.
-- **Multi-View Dashboard**: Switch between different analytical layouts on the fly:
-  - **[1] Authors & Teams**: View all-time Top Authors, Fastest Growing Authors (Last 90 Days), and a fading chronological feed of Recent Merges.
-  - **[2] Files & Tech Stack**: View the Most Churned Files (identifying code hotspots) and track how your Language Breakdown (Net Lines per Extension) evolves.
-  - **[3] Largest Commits**: A running "Wall of Fame" tracking the most massive refactors and formatting drops to ever hit the repository.
+- **Asynchronous Parsing**: Uses `git2` bindings and background threads to parse repositories without blocking the UI.
+- **Animation**: Visualizes repository changes chronologically, showing commits and line count averages over time.
+- **Multi-View Interface**: Switch between different layouts using keyboard shortcuts:
+  - **[1] Authors & Teams**: Displays all-time Top Authors, Fastest Growing Authors (Last 90 Days), and Recent Merges.
+  - **[2] Files & Tech Stack**: Displays Most Modified Files and a Line Breakdown per file extension.
+  - **[3] Largest Commits**: Displays a list of the largest commits by total lines changed.
 
 ## Installation and Usage
 
-To run the analyzer, ensure you have Rust installed and run:
+Ensure Rust and Cargo are installed, then build and run the application:
 
 ```bash
 cargo run --release
 ```
 
-By default, the tool will analyze the repository located in your current working directory. You can optionally target any other repository on your system by providing the `--path` argument:
+By default, the tool analyzes the Git repository in the current working directory. To analyze a different repository, use the `--path` argument:
 
 ```bash
-cargo run --release -- --path /path/to/some-other-repo
+cargo run --release -- --path /path/to/repo
 ```
 
-### Controls
-
-Use your keyboard to drive the TUI:
+## Controls
 
 - **`1`**: Switch to Authors & Merges View.
 - **`2`**: Switch to Files & Tech Stack View.
 - **`3`**: Switch to Largest Commits View.
-- **`Spacebar`**: Pause / Play the timeline stream.
-- **`q` or `Esc`**: Quit the dashboard.
+- **`Spacebar`**: Pause or Play the timeline.
+- **`q` or `Esc`**: Quit the application.
