@@ -1,6 +1,8 @@
 use chrono::{DateTime, TimeZone, Utc};
-use git2::{Repository, Oid};
-use std::path::Path;
+use git2::Repository;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 
 #[derive(Debug, Clone)]
 pub struct CommitInfo {
@@ -12,51 +14,58 @@ pub struct CommitInfo {
     pub lines_deleted: usize,
 }
 
-pub fn extract_commits<P: AsRef<Path>>(repo_path: P) -> Result<Vec<CommitInfo>, git2::Error> {
-    let repo = Repository::open(repo_path)?;
-    let mut revwalk = repo.revwalk()?;
-    revwalk.push_head()?;
-    revwalk.set_sorting(git2::Sort::TIME | git2::Sort::REVERSE)?;
+pub fn stream_commits<P: AsRef<Path>>(repo_path: P) -> (mpsc::Receiver<CommitInfo>, thread::JoinHandle<Result<(), String>>) {
+    let (tx, rx) = mpsc::channel();
+    let path_buf: PathBuf = repo_path.as_ref().to_path_buf();
 
-    let mut commits = Vec::new();
+    let handle = thread::spawn(move || -> Result<(), String> {
+        let repo = Repository::open(&path_buf).map_err(|e| e.to_string())?;
+        let mut revwalk = repo.revwalk().map_err(|e| e.to_string())?;
+        revwalk.push_head().map_err(|e| e.to_string())?;
+        revwalk.set_sorting(git2::Sort::TIME | git2::Sort::REVERSE).map_err(|e| e.to_string())?;
 
-    for oid_result in revwalk {
-        let oid = oid_result?;
-        let commit = repo.find_commit(oid)?;
+        for oid_result in revwalk {
+            let oid = oid_result.map_err(|e| e.to_string())?;
+            let commit = repo.find_commit(oid).map_err(|e| e.to_string())?;
 
-        // Author
-        let author = commit.author();
-        let name = author.name().unwrap_or("Unknown").to_string();
+            // Author
+            let author = commit.author();
+            let name = author.name().unwrap_or("Unknown").to_string();
 
-        // Time
-        let time = commit.time();
-        let datetime: DateTime<Utc> = Utc.timestamp_opt(time.seconds(), 0).unwrap();
+            // Time
+            let time = commit.time();
+            let datetime: DateTime<Utc> = Utc.timestamp_opt(time.seconds(), 0).unwrap();
 
-        // Diff stats (lines added/deleted)
-        let mut lines_added = 0;
-        let mut lines_deleted = 0;
+            // Diff stats (lines added/deleted)
+            let tree = commit.tree().map_err(|e| e.to_string())?;
+            let parent_tree = if commit.parent_count() > 0 {
+                Some(commit.parent(0).map_err(|e| e.to_string())?.tree().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
 
-        let tree = commit.tree()?;
-        let parent_tree = if commit.parent_count() > 0 {
-            Some(commit.parent(0)?.tree()?)
-        } else {
-            None
-        };
+            let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None).map_err(|e| e.to_string())?;
+            let stats = diff.stats().map_err(|e| e.to_string())?;
+            let lines_added = stats.insertions();
+            let lines_deleted = stats.deletions();
 
-        let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
-        let stats = diff.stats()?;
-        lines_added = stats.insertions();
-        lines_deleted = stats.deletions();
+            let info = CommitInfo {
+                id: oid.to_string(),
+                author: name,
+                datetime,
+                timestamp: time.seconds(),
+                lines_added,
+                lines_deleted,
+            };
 
-        commits.push(CommitInfo {
-            id: oid.to_string(),
-            author: name,
-            datetime,
-            timestamp: time.seconds(),
-            lines_added,
-            lines_deleted,
-        });
-    }
+            // Send to UI thread. If it's closed, we can just stop.
+            if tx.send(info).is_err() {
+                break;
+            }
+        }
 
-    Ok(commits)
+        Ok(())
+    });
+
+    (rx, handle)
 }

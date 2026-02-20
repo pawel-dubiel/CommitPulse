@@ -13,63 +13,80 @@ use ratatui::{
 };
 use std::{error::Error, io, collections::HashMap};
 use std::time::Duration;
+use std::sync::mpsc;
 
 use crate::engine::CommitInfo;
 
 struct AppState {
-    commits: Vec<CommitInfo>,
-    current_index: usize,
+    commits_processed: usize,
     total_added: usize,
     total_deleted: usize,
     authors: HashMap<String, usize>,
     activity_timeline: Vec<u64>, // last 30 frames of total changes
     is_playing: bool,
+    is_finished: bool,
+    current_date: String,
+    rx: mpsc::Receiver<CommitInfo>,
 }
 
 impl AppState {
-    fn new(commits: Vec<CommitInfo>) -> Self {
+    fn new(rx: mpsc::Receiver<CommitInfo>) -> Self {
         Self {
-            commits,
-            current_index: 0,
+            commits_processed: 0,
             total_added: 0,
             total_deleted: 0,
             authors: HashMap::new(),
             activity_timeline: vec![0; 30],
             is_playing: true,
+            is_finished: false,
+            current_date: String::from("Starting..."),
+            rx,
         }
     }
 
     fn tick(&mut self) {
-        if !self.is_playing {
+        if !self.is_playing || self.is_finished {
             return;
         }
 
-        if self.current_index < self.commits.len() {
-            let commit = &self.commits[self.current_index];
-            self.total_added += commit.lines_added;
-            self.total_deleted += commit.lines_deleted;
-            
-            *self.authors.entry(commit.author.clone()).or_insert(0) += 1;
+        // Try reading until the queue is empty or channel disconnected
+        // We read a batch to keep the UI smooth if parsing is faster
+        for _ in 0..10 {
+            match self.rx.try_recv() {
+                Ok(commit) => {
+                    self.commits_processed += 1;
+                    self.total_added += commit.lines_added;
+                    self.total_deleted += commit.lines_deleted;
+                    self.current_date = commit.datetime.format("%Y-%m-%d %H:%M:%S").to_string();
+                    
+                    *self.authors.entry(commit.author.clone()).or_insert(0) += 1;
 
-            let total_changes = (commit.lines_added + commit.lines_deleted) as u64;
-            self.activity_timeline.push(total_changes);
-            if self.activity_timeline.len() > 30 {
-                self.activity_timeline.remove(0);
+                    let total_changes = (commit.lines_added + commit.lines_deleted) as u64;
+                    self.activity_timeline.push(total_changes);
+                    if self.activity_timeline.len() > 30 {
+                        self.activity_timeline.remove(0);
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => {
+                    break; // No more commits ready right now
+                },
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.is_finished = true; // Background thread finished
+                    break;
+                }
             }
-
-            self.current_index += 1;
         }
     }
 }
 
-pub fn run_tui(commits: Vec<CommitInfo>) -> Result<(), Box<dyn Error>> {
+pub fn run_tui(rx: mpsc::Receiver<CommitInfo>) -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let app_state = AppState::new(commits);
+    let app_state = AppState::new(rx);
     let tick_rate = Duration::from_millis(100); // 10 ticks per second
     
     let res = run_app(&mut terminal, tick_rate, app_state);
@@ -112,33 +129,26 @@ fn run_app<B: Backend>(
                 )
                 .split(f.area());
 
-            let mut current_date = String::from("No commits");
-            if app.current_index > 0 && app.current_index <= app.commits.len() {
-                let commit = &app.commits[app.current_index - 1];
-                current_date = commit.datetime.format("%Y-%m-%d %H:%M:%S").to_string();
-            }
-
             // 1. Header & Stats
-            let status_text = if app.current_index >= app.commits.len() {
+            let status_text = if app.is_finished {
                 " [FINISHED]"
             } else if app.is_playing {
-                " [PLAYING]"
+                " [STREAMING YAY]"
             } else {
                 " [PAUSED]"
             };
 
             let header_text = format!(
-                " Time: {} {} | Commits processed: {}/{} \n Lines Added: {} | Lines Deleted: {}\n Controls: [Space] Play/Pause | [q] or [Esc] Quit",
-                current_date,
+                " Time: {} {} | Commits Processed: {} \n Lines Added: {} | Lines Deleted: {}\n Controls: [Space] Play/Pause | [q] Quit",
+                app.current_date,
                 status_text,
-                app.current_index,
-                app.commits.len(),
+                app.commits_processed,
                 app.total_added,
                 app.total_deleted
             );
 
             let header = Paragraph::new(header_text)
-                .block(Block::default().borders(Borders::ALL).title(" Git Analyzer - Animated History "))
+                .block(Block::default().borders(Borders::ALL).title(" Git Analyzer - Live Streaming History "))
                 .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
             f.render_widget(header, chunks[0]);
 
@@ -146,7 +156,7 @@ fn run_app<B: Backend>(
             let chart_data: Vec<(&str, u64)> = app.activity_timeline
                 .iter()
                 .enumerate()
-                .map(|(_i, &v)| ("", v)) // We don't need labels for the raw activity
+                .map(|(_i, &v)| ("", v)) 
                 .collect();
 
             let barchart = BarChart::default()
@@ -174,7 +184,7 @@ fn run_app<B: Backend>(
                 .collect();
 
             let authors_widget = List::new(authors_list)
-                .block(Block::default().borders(Borders::ALL).title(" Top Authors (Live) "))
+                .block(Block::default().borders(Borders::ALL).title(" Top Authors (Live Streaming) "))
                 .style(Style::default().fg(Color::White));
             f.render_widget(authors_widget, chunks[2]);
         })?;

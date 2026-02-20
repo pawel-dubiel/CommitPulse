@@ -3,7 +3,7 @@ mod ui;
 
 use clap::Parser;
 use std::path::PathBuf;
-use engine::extract_commits;
+use engine::stream_commits;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -16,14 +16,9 @@ struct Args {
 fn main() {
     let args = Args::parse();
     
-    match extract_commits(&args.path) {
-        Ok(commits) => {
-            if let Err(e) = ui::run_tui(commits) {
-                eprintln!("Error running TUI: {}", e);
-            }
-        },
-        Err(e) => {
-            eprintln!("Error reading repository {:?}", e);
-        }
+    let (rx, _handle) = stream_commits(&args.path);
+    
+    if let Err(e) = ui::run_tui(rx) {
+        eprintln!("Error running TUI: {}", e);
     }
 }
