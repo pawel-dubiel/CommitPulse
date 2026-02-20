@@ -233,7 +233,7 @@ fn run_app<B: Backend>(
 
             let authors_list: Vec<ListItem> = authors_vec
                 .into_iter()
-                .take(15) // Top 15 max
+                .take(20) // Top 20 max
                 .map(|(name, info)| {
                     let avg_add = if info.commits > 0 { info.lines_added / info.commits } else { 0 };
                     let avg_del = if info.commits > 0 { info.lines_deleted / info.commits } else { 0 };
@@ -269,7 +269,7 @@ fn run_app<B: Backend>(
 
             let growing_authors_list: Vec<ListItem> = growing_authors_vec
                 .into_iter()
-                .take(15)
+                .take(20)
                 .map(|(name, info)| {
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{:<20}", name), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
@@ -290,7 +290,7 @@ fn run_app<B: Backend>(
 
             let merges_list: Vec<ListItem> = merges_vec
                 .into_iter()
-                .take(15) // Top 15 max
+                .take(20) // Top 20 max
                 .map(|m| {
                     let summary = m.merge_msg.unwrap_or_else(|| "Unknown Merge".to_string());
                     ListItem::new(Line::from(vec![
