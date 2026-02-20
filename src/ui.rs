@@ -104,7 +104,7 @@ fn run_app<B: Backend>(
                 .margin(1)
                 .constraints(
                     [
-                        Constraint::Length(4),      // Header / Stats
+                        Constraint::Length(5),      // Header / Stats
                         Constraint::Percentage(50), // Activity Chart
                         Constraint::Percentage(50), // Authors List
                     ]
@@ -128,7 +128,7 @@ fn run_app<B: Backend>(
             };
 
             let header_text = format!(
-                " Time: {} {} | Commits processed: {}/{} \n Lines Added: {} | Lines Deleted: {}",
+                " Time: {} {} | Commits processed: {}/{} \n Lines Added: {} | Lines Deleted: {}\n Controls: [Space] Play/Pause | [q] or [Esc] Quit",
                 current_date,
                 status_text,
                 app.current_index,
@@ -146,7 +146,7 @@ fn run_app<B: Backend>(
             let chart_data: Vec<(&str, u64)> = app.activity_timeline
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| ("", v)) // We don't need labels for the raw activity
+                .map(|(_i, &v)| ("", v)) // We don't need labels for the raw activity
                 .collect();
 
             let barchart = BarChart::default()
